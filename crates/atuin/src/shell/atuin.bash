@@ -106,11 +106,23 @@ __atuin_preexec() {
     # attaching state can dynamically change.
     __atuin_update_preexec_backend
 
+    # The fc wrapper uses this counter to see whether preexec already recorded
+    # the command that fc executed.
+    __atuin_preexec_serial=$((${__atuin_preexec_serial-0} + 1))
+
     local id
     id=$(ATUIN_SHELL=bash atuin history start --hook -- "$1" 2>/dev/null)
     export ATUIN_HISTORY_ID=$id
     [[ -n ${__atuin_skip_output_markers:-} ]] || __atuin_mark_output_start
     __atuin_preexec_time=${EPOCHREALTIME-}
+}
+
+# Print the previous history entry without the event number.
+__atuin_previous_history() {
+    (
+        export LC_ALL=C HISTTIMEFORMAT=''
+        builtin history 1 | sed '1 s/^ *[0-9][0-9]*[* ] //'
+    )
 }
 
 __atuin_precmd() {
@@ -123,10 +135,7 @@ __atuin_precmd() {
     if [[ $ATUIN_HISTORY_ID == __bash_preexec_failure__ ]]; then
         # This is the command extraction code taken from bash-preexec
         local previous_command
-        previous_command=$(
-            export LC_ALL=C HISTTIMEFORMAT=''
-            builtin history 1 | sed '1 s/^ *[0-9][0-9]*[* ] //'
-        )
+        previous_command=$(__atuin_previous_history)
         __atuin_skip_output_markers=1
         __atuin_preexec "$previous_command"
     fi
@@ -167,6 +176,179 @@ __atuin_precmd() {
 __atuin_set_ret_value() {
     return ${1:+"$1"}
 }
+
+#------------------------------------------------------------------------------
+# section: fc and edit-and-execute-command
+#
+# Edit-and-execute calls `fc -e`, which skips FCEDIT. The wrapper points that
+# editor at a helper that runs the real editor and saves the temp file. After
+# `builtin fc` returns, the saved buffer is recorded unless preexec already did.
+#
+# An fc alias or function defined after init replaces this wrapper.
+
+__atuin_preexec_serial=${__atuin_preexec_serial-0}
+
+# Nanoseconds since the epoch. EPOCHREALTIME is microseconds on bash 5.
+# Older bash uses date, and falls back to whole seconds when date has no %N.
+__atuin_fc_now_ns() {
+    local __atuin_fc_stamp
+    if [[ -n ${EPOCHREALTIME-} ]]; then
+        __atuin_fc_stamp=${EPOCHREALTIME//[!0-9]/}
+        printf '%s000\n' "$__atuin_fc_stamp"
+        return
+    fi
+    __atuin_fc_stamp=$(date +%s%N 2>/dev/null) || __atuin_fc_stamp=
+    case $__atuin_fc_stamp in
+        *[!0-9]* | '')
+            __atuin_fc_stamp=$(date +%s)
+            printf '%s000000000\n' "$__atuin_fc_stamp"
+            ;;
+        *)
+            printf '%s\n' "$__atuin_fc_stamp"
+            ;;
+    esac
+}
+
+__atuin_fc_editor() {
+    local __atuin_fc_file=$1 __atuin_fc_editor_status
+    # The editor is a command string and may include arguments.
+    eval "$__atuin_fc_saved_editor $(printf '%q' "$__atuin_fc_file")"
+    __atuin_fc_editor_status=$?
+    if ((__atuin_fc_editor_status == 0)) && [[ -r $__atuin_fc_file ]]; then
+        __atuin_fc_buffer=$(<"$__atuin_fc_file")
+        __atuin_fc_edited=1
+        # Start timing when the editor exits, so the duration covers the command.
+        __atuin_fc_started_ns=$(__atuin_fc_now_ns)
+    fi
+    return "$__atuin_fc_editor_status"
+}
+
+__atuin_fc_histignored() {
+    local cmd=$1 prev=$2 rest=${HISTIGNORE-} pat
+    [[ -n $rest ]] || return 1
+    while [[ -n $rest ]]; do
+        pat=${rest%%:*}
+        [[ $pat == '&' ]] && pat=$prev
+        # HISTIGNORE patterns are globs, so the right-hand side stays unquoted.
+        # shellcheck disable=SC2053
+        [[ $cmd == $pat ]] && return 0
+        [[ $rest == *:* ]] || break
+        rest=${rest#*:}
+    done
+    return 1
+}
+
+if ! declare -F fc >/dev/null; then
+    fc() {
+        # The edited command runs in this scope, so a local named status would
+        # hide the caller's variable. READLINE_POINT keeps its name because
+        # bash-preexec checks that variable.
+        local __atuin_fc_status __atuin_fc_outer=${ATUIN_HISTORY_ID-}
+        local __atuin_fc_serial=${__atuin_preexec_serial-0}
+        local __atuin_fc_editor_cmd="" __atuin_fc_prev="" __atuin_fc_saved_debug=""
+        local -a __atuin_fc_args=()
+
+        while (($#)); do
+            case $1 in
+                -e)
+                    if (($# < 2)); then
+                        builtin fc -e
+                        return $?
+                    fi
+                    __atuin_fc_editor_cmd=$2
+                    if [[ $__atuin_fc_editor_cmd == - ]]; then
+                        __atuin_fc_args+=(-e -)
+                    else
+                        __atuin_fc_args+=(-e __atuin_fc_editor)
+                    fi
+                    shift 2
+                    continue
+                    ;;
+                -e?*)
+                    __atuin_fc_editor_cmd=${1#-e}
+                    __atuin_fc_args+=(-e __atuin_fc_editor)
+                    ;;
+                *)
+                    __atuin_fc_args+=("$1")
+                    ;;
+            esac
+            shift
+        done
+
+        if [[ -z $__atuin_fc_editor_cmd || $__atuin_fc_editor_cmd == - ]]; then
+            if [[ -n ${FCEDIT-} ]]; then
+                __atuin_fc_editor_cmd=$FCEDIT
+            elif [[ -n ${EDITOR-} ]]; then
+                __atuin_fc_editor_cmd=$EDITOR
+            else
+                __atuin_fc_editor_cmd='vi'
+            fi
+        fi
+        __atuin_fc_saved_editor=$__atuin_fc_editor_cmd
+        __atuin_fc_buffer=""
+        __atuin_fc_edited=""
+        __atuin_fc_started_ns=""
+        __atuin_fc_prev=$(__atuin_previous_history)
+        # bash 3.2 drops the DEBUG trap while a traced function runs fc, and
+        # running fc with the trap still set executes the trap action as a command.
+        if ((BASH_VERSINFO[0] < 4)); then
+            __atuin_fc_saved_debug=$(trap -p DEBUG)
+            trap - DEBUG
+        fi
+        # A prefix assignment keeps the caller's FCEDIT, including when the editor is interrupted.
+        FCEDIT=__atuin_fc_editor builtin fc "${__atuin_fc_args[@]}"
+        __atuin_fc_status=$?
+        local __atuin_fc_finished_ns=""
+        if [[ -n ${__atuin_fc_started_ns-} ]]; then
+            __atuin_fc_finished_ns=$(__atuin_fc_now_ns)
+        fi
+
+        if [[ -n $__atuin_fc_outer && $__atuin_fc_outer != "${ATUIN_HISTORY_ID-}" ]]; then
+            (atuin history end --hook --exit "$__atuin_fc_status" -- "$__atuin_fc_outer" >/dev/null 2>&1 &)
+        fi
+
+        # Edit-and-execute can return to the prompt without PROMPT_COMMAND.
+        # Turn interactive mode back on so bash-preexec records the next command.
+        if declare -F __bp_interactive_mode >/dev/null; then
+            __bp_interactive_mode force
+        fi
+
+        if [[ -n ${__atuin_fc_edited-} && ${__atuin_preexec_serial-0} -eq $__atuin_fc_serial ]]; then
+            local __atuin_fc_command=$__atuin_fc_buffer __atuin_fc_id
+            # ble.sh records HISTIGNORE matches, and bash-preexec does not.
+            if [[ -n ${__atuin_fc_command//[[:space:]]/} ]] && { [[ ${BLE_ATTACHED-} ]] || ! __atuin_fc_histignored "$__atuin_fc_command" "$__atuin_fc_prev"; }; then
+                __atuin_fc_id=$(ATUIN_SHELL=bash atuin history start --hook -- "$__atuin_fc_command" 2>/dev/null)
+                if [[ -n $__atuin_fc_id ]]; then
+                    local __atuin_fc_duration=""
+                    if [[ -n $__atuin_fc_finished_ns && -n ${__atuin_fc_started_ns-} ]]; then
+                        __atuin_fc_duration=$((__atuin_fc_finished_ns - __atuin_fc_started_ns))
+                        if ((__atuin_fc_duration < 0)); then
+                            __atuin_fc_duration=0
+                        fi
+                    fi
+                    (atuin history end --hook --exit "$__atuin_fc_status" ${__atuin_fc_duration:+"--duration=$__atuin_fc_duration"} -- "$__atuin_fc_id" >/dev/null 2>&1 &)
+                fi
+            fi
+        fi
+        __atuin_fc_edited=""
+        __atuin_fc_started_ns=""
+        # Restore after recording. bash 3.2 runs the DEBUG trap for the rest of
+        # this traced function, and bash-preexec would record the edited command again.
+        # READLINE_POINT makes bash-preexec ignore those internal commands.
+        if ((BASH_VERSINFO[0] < 4)); then
+            local READLINE_POINT=0
+            if [[ -z $(trap -p DEBUG) && -n $__atuin_fc_saved_debug ]]; then
+                eval "$__atuin_fc_saved_debug"
+            fi
+        fi
+        return "$__atuin_fc_status"
+    }
+    # bash 3.2 restores the DEBUG trap when a function returns. The trace
+    # attribute keeps a trap that the edited command sets.
+    if ((BASH_VERSINFO[0] < 4)); then
+        declare -ft fc
+    fi
+fi
 
 __atuin_pre_bind_functions=()
 __atuin_run_pre_bind_functions() {

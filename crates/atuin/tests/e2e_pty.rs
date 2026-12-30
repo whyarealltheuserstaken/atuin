@@ -46,6 +46,279 @@ fn executed_line(screen: &str, marker: &str) -> bool {
     screen.lines().any(|l| l.trim() == marker)
 }
 
+fn history_command_count(env: &FreshEnv, command: &str) -> usize {
+    let mut list = env.atuin(&["history", "list", "--format", "{command}<END>"]);
+    list.env("ATUIN_SESSION", SESSION);
+    output(list).matches(&format!("{command}<END>")).count()
+}
+
+fn wait_for_history_command(env: &FreshEnv, command: &str) {
+    wait_until(&format!("history entry {command:?}"), || history_command_count(env, command) == 1);
+}
+
+fn history_duration_ns(env: &FreshEnv, command: &str) -> Option<i64> {
+    let mut list = env.atuin(&["history", "list", "--style", "ndjson"]);
+    list.env("ATUIN_SESSION", SESSION);
+    output(list)
+        .lines()
+        .filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+            if entry["command"].as_str() != Some(command) {
+                return None;
+            }
+            entry["duration_ns"].as_i64().filter(|duration| *duration >= 0)
+        })
+        .max()
+}
+
+fn write_fc_editor(home: &Path) -> PathBuf {
+    let editor = home.join("edit-history");
+    std::fs::write(
+        &editor,
+        r#"#!/bin/bash
+if [[ -f $HOME/editor.interrupt ]]; then
+    echo ready > "$HOME/editor.ready"
+    sleep 30
+    exit 130
+fi
+cat "$HOME/editor.next" > "$1"
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    editor
+}
+
+fn wait_for_prompt_after_interrupt(pty: &PtyShell) {
+    pty.wait_for_screen("prompt after interrupt", |screen| {
+        screen.lines().any(|line| {
+            let line = line.trim();
+            line == PROMPT || line == format!("^C{PROMPT}")
+        })
+    });
+}
+
+/// Bash runs edit-and-execute and `fc` without the usual history hooks. The next
+/// command after each of those paths still has to be stored once.
+#[rstest]
+fn bash_edit_and_fc_record_history(#[files("tests/shells/bash-*.toml")] setup: PathBuf) {
+    let Some(found) = shell::Setup::find(&setup) else {
+        return;
+    };
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let editor = write_fc_editor(env.home());
+    let editor = editor.display().to_string();
+    let vars = BTreeMap::from([
+        ("EDITOR".to_owned(), editor.clone()),
+        ("VISUAL".to_owned(), editor.clone()),
+        ("FCEDIT".to_owned(), editor.clone()),
+    ]);
+    let (pty, _) = found.spawn(&env, vars, "");
+
+    let marker = marker();
+    pty.send_line(
+        "trap -p DEBUG > \"$HOME/debug.before\"; trap -p RETURN > \"$HOME/return.before\"",
+    );
+    wait_until("trap snapshot", || env.home().join("debug.before").is_file());
+
+    let initial = format!("echo initial-{marker}");
+    let edited = format!("echo edited-{marker}");
+    std::fs::write(env.home().join("editor.next"), format!("{edited}\n")).unwrap();
+    pty.send_str(&initial);
+    pty.send(b"\x18\x05");
+    pty.wait_for_line(&format!("edited-{marker}"));
+    pty.wait_for_prompt();
+    let after_edit = format!("echo after-edit-{marker}");
+    pty.send_line(&after_edit);
+    wait_for_history_command(&env, &edited);
+    wait_for_history_command(&env, &after_edit);
+    assert_eq!(history_command_count(&env, &initial), 0);
+
+    let fc_edited = format!("echo fc-edited-{marker}");
+    std::fs::write(env.home().join("editor.next"), format!("{fc_edited}\n")).unwrap();
+    pty.send_line("fc");
+    pty.wait_for_line(&format!("fc-edited-{marker}"));
+    pty.wait_for_prompt();
+    let after_fc = format!("echo after-fc-{marker}");
+    pty.send_line(&after_fc);
+    wait_for_history_command(&env, &fc_edited);
+    wait_for_history_command(&env, &after_fc);
+
+    let multi = format!("echo multi-one-{marker}\necho multi-two-{marker}");
+    std::fs::write(env.home().join("editor.next"), format!("{multi}\n")).unwrap();
+    pty.send_line("fc");
+    pty.wait_for_line(&format!("multi-two-{marker}"));
+    pty.wait_for_prompt();
+    wait_for_history_command(&env, &multi);
+
+    std::fs::write(
+        env.home().join("editor.next"),
+        format!("trap 'echo edited-return-{marker}' RETURN\necho trap-edited-{marker}\n"),
+    )
+    .unwrap();
+    pty.send_line("fc");
+    pty.wait_for_line(&format!("trap-edited-{marker}"));
+    pty.wait_for_prompt();
+    pty.send_line("trap -p RETURN > \"$HOME/return.after\"; trap -p DEBUG > \"$HOME/debug.after\"");
+    wait_until("trap output", || env.home().join("debug.after").is_file());
+    let return_after = std::fs::read_to_string(env.home().join("return.after")).unwrap();
+    let debug_before = std::fs::read_to_string(env.home().join("debug.before")).unwrap();
+    let debug_after = std::fs::read_to_string(env.home().join("debug.after")).unwrap();
+    assert!(
+        return_after.contains(&format!("edited-return-{marker}")),
+        "RETURN trap from the edited command was replaced: {return_after}"
+    );
+    assert_eq!(debug_after, debug_before, "DEBUG trap changed across fc");
+    assert!(
+        !debug_after.contains("trap -- ':' DEBUG"),
+        "a DEBUG trap appeared where the snapshot had none: {debug_after}"
+    );
+    wait_for_history_command(&env, &format!("echo trap-edited-{marker}"));
+
+    let interrupted = format!("echo interrupted-{marker}");
+    std::fs::write(env.home().join("editor.interrupt"), "").unwrap();
+    let _ = std::fs::remove_file(env.home().join("editor.ready"));
+    pty.send_str(&interrupted);
+    pty.send(b"\x18\x05");
+    wait_until("editor waiting for interrupt", || env.home().join("editor.ready").is_file());
+    pty.send(b"\x03");
+    wait_for_prompt_after_interrupt(&pty);
+    let after_interrupt = format!(
+        "echo after-interrupt-{marker}; printf 'FCEDIT=%s\\n' \"${{FCEDIT-unset}}\" > \
+         \"$HOME/fcedit.after\""
+    );
+    pty.send_line(&after_interrupt);
+    wait_for_history_command(&env, &after_interrupt);
+    wait_until("FCEDIT snapshot", || env.home().join("fcedit.after").is_file());
+    assert_eq!(history_command_count(&env, &interrupted), 0);
+    std::fs::remove_file(env.home().join("editor.interrupt")).unwrap();
+    let fcedit = std::fs::read_to_string(env.home().join("fcedit.after")).unwrap();
+    assert_eq!(fcedit.trim(), format!("FCEDIT={editor}"));
+
+    pty.send_line("eval \"$(atuin init bash)\"");
+
+    let ignored = format!("echo secret-{marker}");
+    pty.send_line("HISTIGNORE='echo secret*'");
+    std::fs::write(env.home().join("editor.next"), format!("{ignored}\n")).unwrap();
+    pty.send_line("fc");
+    pty.wait_for_line(&format!("secret-{marker}"));
+    pty.wait_for_prompt();
+    let typed_ignored = format!("echo secret-typed-{marker}");
+    pty.send_line(&typed_ignored);
+
+    // The editor is instant here, so a duration near one second is the command.
+    let slept = format!("sleep 1 # {marker}");
+    std::fs::write(env.home().join("editor.next"), format!("{slept}\n")).unwrap();
+    pty.send_line("fc");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut slept_ns = None;
+    while std::time::Instant::now() < deadline {
+        slept_ns = history_duration_ns(&env, &slept);
+        if slept_ns.is_some_and(|duration| duration >= 900_000_000) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        slept_ns.is_some_and(|duration| duration >= 900_000_000),
+        "edited sleep duration was {slept_ns:?}"
+    );
+    let ble =
+        setup.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.contains("blesh"));
+    let expected = usize::from(ble);
+    assert_eq!(history_command_count(&env, &ignored), expected);
+    assert_eq!(history_command_count(&env, &typed_ignored), expected);
+
+    let debug_marker = format!("edited-debug-{marker}");
+    std::fs::write(
+        env.home().join("editor.next"),
+        format!("trap ': {debug_marker}' DEBUG\necho debug-edited-{marker}\n"),
+    )
+    .unwrap();
+    pty.send_line("fc");
+    pty.wait_for_line(&format!("debug-edited-{marker}"));
+    pty.wait_for_prompt();
+    pty.send_line("trap -p DEBUG > \"$HOME/debug.edited\"");
+    wait_until("edited DEBUG trap", || env.home().join("debug.edited").is_file());
+    let debug_edited = std::fs::read_to_string(env.home().join("debug.edited")).unwrap();
+    assert!(
+        debug_edited.contains(&debug_marker),
+        "DEBUG trap from the edited command was replaced: {debug_edited}"
+    );
+}
+
+/// The edited command runs while `fc` is still active, so assignments to names
+/// the wrapper uses must land in the caller's variables.
+#[rstest]
+fn bash_edited_command_keeps_caller_variables(#[files("tests/shells/bash-*.toml")] setup: PathBuf) {
+    let Some(found) = shell::Setup::find(&setup) else {
+        return;
+    };
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let editor = write_fc_editor(env.home());
+    let editor = editor.display().to_string();
+    let vars = BTreeMap::from([
+        ("EDITOR".to_owned(), editor.clone()),
+        ("VISUAL".to_owned(), editor.clone()),
+        ("FCEDIT".to_owned(), editor),
+    ]);
+    let (pty, _) = found.spawn(&env, vars, "");
+    let marker = marker();
+    // ble.sh can leave the first command unfinished, so run one command before the edit.
+    pty.send_line(&format!("echo ready-{marker}"));
+    pty.wait_for_line(&format!("ready-{marker}"));
+    std::fs::write(env.home().join("editor.next"), "status=foo; id=bar\n").unwrap();
+    pty.send_str(&format!("echo initial-{marker}"));
+    pty.send(b"\x18\x05");
+    pty.wait_for_prompt();
+    pty.send_line(&format!(
+        "printf 'status=%s id=%s\\n' \"$status\" \"$id\" > \"$HOME/vars.after\"; echo vars-{marker}"
+    ));
+    wait_until("variable snapshot", || env.home().join("vars.after").is_file());
+    let vars_after = std::fs::read_to_string(env.home().join("vars.after")).unwrap();
+    assert_eq!(vars_after.trim(), "status=foo id=bar");
+    wait_for_history_command(&env, "status=foo; id=bar");
+}
+
+/// With bash-preexec disabled, edit-and-execute must not install a DEBUG trap.
+#[rstest]
+fn bash_edit_and_execute_leaves_debug_trap_unset(
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
+) {
+    let Some(found) = shell::Setup::find(&setup) else {
+        return;
+    };
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let editor = write_fc_editor(env.home());
+    let editor = editor.display().to_string();
+    let vars = BTreeMap::from([
+        ("EDITOR".to_owned(), editor.clone()),
+        ("VISUAL".to_owned(), editor.clone()),
+        ("FCEDIT".to_owned(), editor),
+        ("ATUIN_NO_BUILTIN_PREEXEC".to_owned(), "1".to_owned()),
+    ]);
+    let (pty, _) = found.spawn(&env, vars, "");
+    let marker = marker();
+    let edited = format!("echo edited-{marker}");
+    std::fs::write(env.home().join("editor.next"), format!("{edited}\n")).unwrap();
+    pty.send_str(&format!("echo initial-{marker}"));
+    pty.send(b"\x18\x05");
+    pty.wait_for_line(&format!("edited-{marker}"));
+    pty.wait_for_prompt();
+    pty.send_line("trap -p DEBUG > \"$HOME/debug.none\"");
+    wait_until("DEBUG trap snapshot", || env.home().join("debug.none").is_file());
+    let debug = std::fs::read_to_string(env.home().join("debug.none")).unwrap();
+    assert!(debug.trim().is_empty(), "DEBUG trap was installed: {debug}");
+    wait_for_history_command(&env, &edited);
+}
+
 #[rstest]
 fn shell_hooks_record_history(#[files("tests/shells/*.toml")] setup: PathBuf) {
     let Some(shell) = Shell::start(&setup, None) else {
