@@ -317,6 +317,17 @@ fn bash_edit_and_execute_leaves_debug_trap_unset(
     let debug = std::fs::read_to_string(env.home().join("debug.none")).unwrap();
     assert!(debug.trim().is_empty(), "DEBUG trap was installed: {debug}");
     wait_for_history_command(&env, &edited);
+
+    let rerun_log = env.home().join("rerun.count");
+    pty.send_line(&format!("echo rerun-{marker} >> \"$HOME/rerun.count\""));
+    wait_until("first rerun line", || {
+        std::fs::read_to_string(&rerun_log).is_ok_and(|text| text.lines().count() == 1)
+    });
+    std::fs::write(env.home().join("editor.next"), format!("echo editor-ran-{marker}\n")).unwrap();
+    pty.send_line("fc -e-");
+    wait_until("fc -e- reran the last command", || {
+        std::fs::read_to_string(&rerun_log).is_ok_and(|text| text.lines().count() == 2)
+    });
 }
 
 #[rstest]

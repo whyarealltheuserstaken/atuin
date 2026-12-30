@@ -264,6 +264,11 @@ if ! declare -F fc >/dev/null; then
                     shift 2
                     continue
                     ;;
+                -e-)
+                    # fc -e- reruns the command without an editor, same as fc -e -.
+                    __atuin_fc_editor_cmd=-
+                    __atuin_fc_args+=(-e -)
+                    ;;
                 -e?*)
                     __atuin_fc_editor_cmd=${1#-e}
                     __atuin_fc_args+=(-e __atuin_fc_editor)
